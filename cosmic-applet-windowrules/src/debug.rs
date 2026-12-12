@@ -7,7 +7,8 @@ use crate::cap_exceptions::{ExceptionMatcher, cap_exempt};
 use crate::config::Config;
 use crate::decide::{
     MonitorWatch, RESHUFFLE_SETTLE, Reshuffle, Resolved, Selected, SettleTicket, connected_outputs,
-    matching_rules, reshuffle_moves, resolve_output, select_rule,
+    count_met, earlier_windows, matching_rules, prior_matches, reshuffle_moves, resolve_output,
+    select_rule,
 };
 use crate::wayland::{OutputSnapshot, ToplevelSnapshot, WlEvent, WorkspaceSnapshot, run as wl_run};
 
@@ -114,7 +115,7 @@ pub fn run() {
                         "[new toplevel] app_id={:?} title={:?} id={:?}",
                         t.app_id, t.title, t.identifier
                     );
-                    explain_decision(&config, &workspaces, &outputs, &t);
+                    explain_decision(&config, &workspaces, &outputs, &toplevels, &t);
                     // Queue it for placement, same as the applet, so the next
                     // snapshot's cap step accounts for it.
                     cap_planner.note_new(&t.identifier);
@@ -130,13 +131,15 @@ fn print_rules(config: &Config) {
         let status = if r.enabled { "enabled" } else { "disabled" };
         println!(
             "  [{status}] label={:?} app_id={:?} title_contains={:?} \
-             → target={} output={:?} selector={:?} switch_to_workspace={} skip_empty_title={}",
+             → target={} output={:?} selector={:?} min_existing={} switch_to_workspace={} \
+             skip_empty_title={}",
             r.label,
             r.app_id,
             r.title_contains,
             r.target.display(),
             r.target_output,
             r.output_selector,
+            r.min_existing,
             r.switch_to_workspace,
             r.skip_empty_title,
         );
@@ -236,8 +239,10 @@ fn explain_decision(
     config: &Config,
     workspaces: &[WorkspaceSnapshot],
     outputs: &[OutputSnapshot],
+    toplevels: &[ToplevelSnapshot],
     t: &ToplevelSnapshot,
 ) {
+    let earlier = earlier_windows(toplevels, &t.identifier);
     let competitors = matching_rules(&config.rules, &t.app_id, &t.title);
     if competitors.is_empty() {
         // Explain *why* nothing matched — the two silent filters bite here.
@@ -270,12 +275,39 @@ fn explain_decision(
             }
             (Resolved::Missing, None) => "target monitor NOT connected".to_owned(),
         };
-        println!("        - {:?} → {} ({avail})", r.label, r.target.display());
+        let count = if r.min_existing == 0 {
+            String::new()
+        } else {
+            let seen = prior_matches(r, earlier);
+            let verdict = if count_met(r, earlier) {
+                "met"
+            } else {
+                "NOT met — rule skipped"
+            };
+            format!(
+                "; needs {} earlier window(s), found {seen}: {verdict}",
+                r.min_existing
+            )
+        };
+        println!(
+            "        - {:?} → {} ({avail}{count})",
+            r.label,
+            r.target.display()
+        );
     }
 
-    let Some(selected) = select_rule(&config.rules, workspaces, outputs, &t.app_id, &t.title)
-    else {
-        println!("    → no rule applies: no matching rule's monitor is connected.");
+    let Some(selected) = select_rule(
+        &config.rules,
+        workspaces,
+        outputs,
+        &t.app_id,
+        &t.title,
+        earlier,
+    ) else {
+        println!(
+            "    → no rule applies: no matching rule has its monitor connected and its \
+             window count met."
+        );
         return;
     };
     describe_action(selected);

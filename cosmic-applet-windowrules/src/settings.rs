@@ -143,7 +143,11 @@ impl MonitorMatch {
     }
 }
 
+/// Upper bound for the form's window-count spinner.
+const MAX_MIN_EXISTING: u32 = 20;
+
 #[derive(Debug, Clone)]
+
 struct Form {
     app_id: String,
     title_contains: String,
@@ -152,6 +156,7 @@ struct Form {
     switch_to_workspace: bool,
     skip_empty_title: bool,
     monitor_match: MonitorMatch,
+    min_existing: u32,
     mode: FormMode,
 }
 
@@ -166,6 +171,7 @@ impl Default for Form {
             switch_to_workspace: false,
             skip_empty_title: true,
             monitor_match: MonitorMatch::Connector,
+            min_existing: 0,
             mode: FormMode::Idle,
         }
     }
@@ -183,6 +189,7 @@ pub enum Msg {
     FormMonitorMatch(usize),
     FormSwitchToWorkspace(bool),
     FormSkipEmptyTitle(bool),
+    FormMinExisting(u32),
     StartCreate,
     SaveRule,
     EditRule(Uuid),
@@ -341,6 +348,7 @@ impl cosmic::Application for SettingsApp {
             }
             Msg::FormSwitchToWorkspace(v) => self.form.switch_to_workspace = v,
             Msg::FormSkipEmptyTitle(v) => self.form.skip_empty_title = v,
+            Msg::FormMinExisting(v) => self.form.min_existing = v.min(MAX_MIN_EXISTING),
             Msg::StartCreate => {
                 self.form = Form::default();
                 self.form.mode = FormMode::Creating;
@@ -517,6 +525,7 @@ impl SettingsApp {
         candidate.output_selector.clone_from(&output_selector);
         candidate.switch_to_workspace = self.form.switch_to_workspace;
         candidate.skip_empty_title = self.form.skip_empty_title;
+        candidate.min_existing = self.form.min_existing;
 
         // Reject only an *exact* duplicate — same window match AND same
         // workspace+output destination. Two rules matching the same window but
@@ -550,6 +559,7 @@ impl SettingsApp {
                 r.output_selector = output_selector;
                 r.switch_to_workspace = self.form.switch_to_workspace;
                 r.skip_empty_title = self.form.skip_empty_title;
+                r.min_existing = self.form.min_existing;
                 self.try_results.remove(&id);
             } else {
                 self.status = Some(Status::error("Rule no longer exists."));
@@ -586,6 +596,7 @@ impl SettingsApp {
             switch_to_workspace: rule.switch_to_workspace,
             skip_empty_title: rule.skip_empty_title,
             monitor_match: MonitorMatch::from_rule(&rule),
+            min_existing: rule.min_existing,
             mode: FormMode::Editing(id),
         };
         // Rebuild the choices now that we're editing: `build_ws_choices` keeps
@@ -758,6 +769,41 @@ impl SettingsApp {
         }
     }
 
+    fn min_existing_section(&self) -> Element<'_, Msg> {
+        // spin_button's label is the value shown between -/+; the description
+        // goes in the row and caption.
+        let min_existing_row = Row::new()
+            .align_y(Alignment::Center)
+            .spacing(8)
+            .push(text::body("Only after this many windows").width(Length::Fill))
+            .push(spin_button(
+                self.form.min_existing.to_string(),
+                self.form.min_existing,
+                1,
+                0,
+                MAX_MIN_EXISTING,
+                Msg::FormMinExisting,
+            ));
+        let min_existing_hint = text::caption(match self.form.min_existing {
+            0 => "Applies to every matching window.".to_owned(),
+            n => format!(
+                "Applies only when at least {n} other matching window(s) were \
+                 opened before this one. Put it above a rule with 0 to send \
+                 later windows somewhere else than the first."
+            ),
+        });
+        container(
+            Column::new()
+                .spacing(4)
+                .push(min_existing_row)
+                .push(min_existing_hint),
+        )
+        .padding(8)
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::Card)
+        .into()
+    }
+
     fn form_card(&self) -> Element<'_, Msg> {
         let is_editing = matches!(self.form.mode, FormMode::Editing(_));
         let heading_text = if is_editing { "Edit rule" } else { "Add rule" };
@@ -852,6 +898,7 @@ impl SettingsApp {
             .push(title)
             .push(ws_section)
             .push(monitor_section)
+            .push(self.min_existing_section())
             .push(switch_toggle)
             .push(skip_empty_toggle)
             .push(status)
@@ -1062,7 +1109,11 @@ fn rule_row<'a>(
         Some(t) => format!("{}  (title ⊇ \"{}\")", r.app_id, t),
         None => r.app_id.clone(),
     };
-    let secondary = format!("→  workspace {target_str}{switch_suffix}");
+    let count_suffix = match r.min_existing {
+        0 => String::new(),
+        n => format!("  · after {n} window(s)"),
+    };
+    let secondary = format!("→  workspace {target_str}{switch_suffix}{count_suffix}");
     let summary = Column::new()
         .spacing(2)
         .push(text::body(primary))

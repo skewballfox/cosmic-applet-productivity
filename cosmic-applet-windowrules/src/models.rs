@@ -32,6 +32,12 @@ pub struct Rule {
     /// takes precedence over `target_output` (which is then left `None`).
     #[serde(default)]
     pub output_selector: Option<OutputSelector>,
+    /// Apply only when at least this many other windows the rule matches were
+    /// opened before this one. `0` (the default) means always, so a pair like
+    /// "1 → external screen" above "0 → laptop" sends an app's second window
+    /// elsewhere than its first.
+    #[serde(default)]
+    pub min_existing: u32,
 }
 
 fn default_skip_empty_title() -> bool {
@@ -70,6 +76,7 @@ impl Rule {
             switch_to_workspace: false,
             skip_empty_title: true,
             output_selector: None,
+            min_existing: 0,
         }
     }
 
@@ -111,6 +118,7 @@ impl Rule {
             && self.target == other.target
             && self.target_output == other.target_output
             && self.output_selector == other.output_selector
+            && self.min_existing == other.min_existing
     }
 }
 
@@ -182,6 +190,7 @@ mod tests {
             switch_to_workspace: false,
             skip_empty_title: true,
             output_selector: None,
+            min_existing: 0,
         }
     }
 
@@ -323,5 +332,13 @@ mod tests {
         let mut d = a.clone();
         d.target = WorkspaceTarget::ByName("2".into());
         assert!(!a.is_duplicate_of(&d));
+    }
+    #[test]
+    fn window_count_distinguishes_duplicates() {
+        let a = Rule::new("firefox", WorkspaceTarget::ByName("1".into()));
+        let mut b = a.duplicated();
+        assert!(a.is_duplicate_of(&b));
+        b.min_existing = 1;
+        assert!(!a.is_duplicate_of(&b));
     }
 }

@@ -39,8 +39,10 @@ pub fn apply_rule(
     };
 
     let mut count = 0usize;
-    for snap in toplevels {
-        if !rule.matches(&snap.app_id, &snap.title) {
+    for (i, snap) in toplevels.iter().enumerate() {
+        if !rule.matches(&snap.app_id, &snap.title)
+            || !crate::decide::count_met(rule, &toplevels[..i])
+        {
             continue;
         }
         sender.send(WlCommand::MoveToplevelToWorkspace {

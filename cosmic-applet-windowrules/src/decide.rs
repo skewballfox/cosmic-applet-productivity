@@ -70,6 +70,37 @@ pub fn matching_rules<'a>(rules: &'a [Rule], app_id: &str, title: &str) -> Vec<&
     rules.iter().filter(|r| r.matches(app_id, title)).collect()
 }
 
+/// Windows opened before the one with `identifier`, i.e. those preceding it in
+/// `toplevels` (kept in opening order). A window not in the list yet counts
+/// every listed window as earlier.
+pub fn earlier_windows<'a>(
+    toplevels: &'a [ToplevelSnapshot],
+    identifier: &str,
+) -> &'a [ToplevelSnapshot] {
+    let end = toplevels
+        .iter()
+        .position(|t| t.identifier == identifier)
+        .unwrap_or(toplevels.len());
+    &toplevels[..end]
+}
+
+/// How many of `earlier` the rule itself would match. Counting by the rule's
+/// own predicate keeps title filters and `skip_empty_title` consistent: a
+/// rule for Chrome's Gmail window counts only earlier Gmail windows, and
+/// title-less popups never count.
+pub fn prior_matches(rule: &Rule, earlier: &[ToplevelSnapshot]) -> usize {
+    earlier
+        .iter()
+        .filter(|t| rule.matches(&t.app_id, &t.title))
+        .count()
+}
+
+/// Whether the rule's `min_existing` condition holds given the earlier windows.
+pub fn count_met(rule: &Rule, earlier: &[ToplevelSnapshot]) -> bool {
+    rule.min_existing == 0
+        || usize::try_from(rule.min_existing).is_ok_and(|n| prior_matches(rule, earlier) >= n)
+}
+
 /// Pick the rule to apply to a window. Rules matching the same window form an
 /// ordered fallback list: prefer the first (top-most) whose target monitor is
 /// currently connected, so "workspace 1 on the external screen" wins when it's
@@ -77,15 +108,20 @@ pub fn matching_rules<'a>(rules: &'a [Rule], app_id: &str, title: &str) -> Vec<&
 /// If none of the targets' monitors are present, fall back to the first
 /// connector-based match (best effort — the move may silently no-op). Rules
 /// with a selector never take part in that fallback: with no monitor resolved
-/// they would carry `output: None`, which means "any monitor".
+/// they would carry `output: None`, which means "any monitor". Rules whose
+/// `min_existing` isn't met by `earlier` are skipped entirely.
 pub fn select_rule<'a>(
     rules: &'a [Rule],
     workspaces: &[WorkspaceSnapshot],
     outputs: &'a [OutputSnapshot],
     app_id: &str,
     title: &str,
+    earlier: &[ToplevelSnapshot],
 ) -> Option<Selected<'a>> {
-    let matches = matching_rules(rules, app_id, title);
+    let matches: Vec<&Rule> = matching_rules(rules, app_id, title)
+        .into_iter()
+        .filter(|r| count_met(r, earlier))
+        .collect();
     matches
         .iter()
         .find_map(|r| match resolve_output(r, workspaces, outputs) {
@@ -194,9 +230,16 @@ pub fn reshuffle_moves<'a>(
     let connected = connected_outputs(workspaces);
     toplevels
         .iter()
-        .filter_map(|t| {
-            let Selected { rule, output } =
-                select_rule(rules, workspaces, outputs, &t.app_id, &t.title)?;
+        .enumerate()
+        .filter_map(|(i, t)| {
+            let Selected { rule, output } = select_rule(
+                rules,
+                workspaces,
+                outputs,
+                &t.app_id,
+                &t.title,
+                &toplevels[..i],
+            )?;
             if output.is_some_and(|o| !connected.contains(o)) {
                 return None;
             }
@@ -251,6 +294,7 @@ mod tests {
             switch_to_workspace: false,
             skip_empty_title: true,
             output_selector: None,
+            min_existing: 0,
         }
     }
 
@@ -283,14 +327,14 @@ mod tests {
 
     #[test]
     fn no_rules_no_match() {
-        assert!(select_rule(&[], &[], &[], "flameshot", "Flameshot").is_none());
+        assert!(select_rule(&[], &[], &[], "flameshot", "Flameshot", &[]).is_none());
     }
 
     #[test]
     fn matches_by_app_id() {
         let rules = vec![rule("firefox", None)];
-        assert!(select_rule(&rules, &[], &[], "firefox", "Page").is_some());
-        assert!(select_rule(&rules, &[], &[], "flameshot", "Page").is_none());
+        assert!(select_rule(&rules, &[], &[], "firefox", "Page", &[]).is_some());
+        assert!(select_rule(&rules, &[], &[], "flameshot", "Page", &[]).is_none());
     }
 
     #[test]
@@ -298,8 +342,8 @@ mod tests {
         // A transient overlay (empty title) sharing an app_id must NOT be
         // captured while skip_empty_title is on — this is the flameshot case.
         let rules = vec![rule("flameshot", None)];
-        assert!(select_rule(&rules, &[], &[], "flameshot", "").is_none());
-        assert!(select_rule(&rules, &[], &[], "flameshot", "Flameshot").is_some());
+        assert!(select_rule(&rules, &[], &[], "flameshot", "", &[]).is_none());
+        assert!(select_rule(&rules, &[], &[], "flameshot", "Flameshot", &[]).is_some());
     }
 
     #[test]
@@ -310,7 +354,7 @@ mod tests {
             rule("firefox", Some("eDP-1")),
         ];
         // Only the laptop panel is connected → the eDP-1 rule wins.
-        let picked = select_rule(&rules, &[ws("eDP-1")], &[], "firefox", "Page").unwrap();
+        let picked = select_rule(&rules, &[ws("eDP-1")], &[], "firefox", "Page", &[]).unwrap();
         assert_eq!(picked.output, Some("eDP-1"));
     }
 
@@ -321,7 +365,7 @@ mod tests {
             rule("firefox", Some("eDP-1")),
         ];
         // Neither monitor connected → first match wins (best effort).
-        let picked = select_rule(&rules, &[], &[], "firefox", "Page").unwrap();
+        let picked = select_rule(&rules, &[], &[], "firefox", "Page", &[]).unwrap();
         assert_eq!(picked.output, Some("DP-4"));
     }
 
@@ -343,12 +387,12 @@ mod tests {
         ];
         let outputs = [out("DP-2", true), out("eDP-1", false)];
         let wss = [ws("DP-2"), ws("eDP-1")];
-        let picked = select_rule(&rules, &wss, &outputs, "code", "x").unwrap();
+        let picked = select_rule(&rules, &wss, &outputs, "code", "x", &[]).unwrap();
         assert_eq!(picked.rule.output_selector, Some(OutputSelector::Portrait));
         assert_eq!(picked.output, Some("DP-2"));
 
         // Unplug the portrait monitor: the built-in rule takes over.
-        let picked = select_rule(&rules, &wss[1..], &outputs[1..], "code", "x").unwrap();
+        let picked = select_rule(&rules, &wss[1..], &outputs[1..], "code", "x", &[]).unwrap();
         assert_eq!(picked.rule.output_selector, Some(OutputSelector::Builtin));
         assert_eq!(picked.output, Some("eDP-1"));
     }
@@ -357,14 +401,14 @@ mod tests {
     fn unmatched_selector_is_never_the_fallback() {
         let rules = vec![sel_rule("code", OutputSelector::Portrait)];
         let outputs = [out("eDP-1", false)];
-        assert!(select_rule(&rules, &[ws("eDP-1")], &outputs, "code", "x").is_none());
+        assert!(select_rule(&rules, &[ws("eDP-1")], &outputs, "code", "x", &[]).is_none());
 
         // A connector rule after it still gets the best-effort fallback.
         let rules = vec![
             sel_rule("code", OutputSelector::Portrait),
             rule("code", Some("DP-4")),
         ];
-        let picked = select_rule(&rules, &[ws("eDP-1")], &outputs, "code", "x").unwrap();
+        let picked = select_rule(&rules, &[ws("eDP-1")], &outputs, "code", "x", &[]).unwrap();
         assert_eq!(picked.output, Some("DP-4"));
     }
 
@@ -484,5 +528,105 @@ mod tests {
         let wss = [ws_named("eDP-1", "1", 0)];
         let windows = [window("code", "eDP-1", 3), window("kitty", "eDP-1", 3)];
         assert!(reshuffle_moves(&rules, &wss, &[], &windows).is_empty());
+    }
+    fn nth_window(app: &str, title: &str, n: u32) -> ToplevelSnapshot {
+        ToplevelSnapshot {
+            identifier: format!("{app}-{n}"),
+            title: title.into(),
+            ..window(app, "eDP-1", 0)
+        }
+    }
+
+    fn count_rule(app: &str, sel: OutputSelector, min: u32, ws_name: &str) -> Rule {
+        let mut r = sel_rule(app, sel);
+        r.min_existing = min;
+        r.target = WorkspaceTarget::ByName(ws_name.into());
+        r
+    }
+
+    #[test]
+    fn later_windows_take_the_count_rule() {
+        let rules = vec![
+            count_rule("firefox", OutputSelector::External, 1, "2"),
+            count_rule("firefox", OutputSelector::Builtin, 0, "1"),
+        ];
+        let outputs = [out("DP-3", false), out("eDP-1", false)];
+        let wss = [ws("DP-3"), ws("eDP-1")];
+        let pick = |earlier: &[ToplevelSnapshot]| {
+            select_rule(&rules, &wss, &outputs, "firefox", "Page", earlier)
+                .unwrap()
+                .output
+        };
+
+        assert_eq!(pick(&[]), Some("eDP-1"));
+        assert_eq!(pick(&[nth_window("firefox", "Page", 0)]), Some("DP-3"));
+        // Other apps and title-less popups don't count toward the minimum.
+        assert_eq!(pick(&[nth_window("mpv", "Video", 0)]), Some("eDP-1"));
+        assert_eq!(pick(&[nth_window("firefox", "", 0)]), Some("eDP-1"));
+    }
+
+    #[test]
+    fn count_rule_without_its_monitor_falls_through() {
+        let rules = vec![
+            count_rule("firefox", OutputSelector::External, 1, "2"),
+            count_rule("firefox", OutputSelector::Builtin, 0, "1"),
+        ];
+        let outputs = [out("eDP-1", false)];
+        let earlier = [nth_window("firefox", "Page", 0)];
+        let picked = select_rule(
+            &rules,
+            &[ws("eDP-1")],
+            &outputs,
+            "firefox",
+            "Page",
+            &earlier,
+        )
+        .unwrap();
+        assert_eq!(picked.rule.min_existing, 0);
+    }
+
+    #[test]
+    fn title_filter_limits_what_counts() {
+        let mut r = count_rule("firefox", OutputSelector::Builtin, 1, "1");
+        r.title_contains = Some("mail".into());
+        let earlier = [
+            nth_window("firefox", "News", 0),
+            nth_window("firefox", "Inbox - Mail", 1),
+        ];
+        assert_eq!(prior_matches(&r, &earlier), 1);
+        assert!(count_met(&r, &earlier));
+        assert!(!count_met(&r, &earlier[..1]));
+    }
+
+    #[test]
+    fn earlier_windows_follow_list_order() {
+        let list = [
+            nth_window("firefox", "a", 0),
+            nth_window("firefox", "b", 1),
+            nth_window("firefox", "c", 2),
+        ];
+        assert_eq!(earlier_windows(&list, "firefox-0").len(), 0);
+        assert_eq!(earlier_windows(&list, "firefox-2").len(), 2);
+        // Not listed yet (a brand-new window): everything listed is earlier.
+        assert_eq!(earlier_windows(&list, "firefox-9").len(), 3);
+    }
+
+    #[test]
+    fn reshuffle_counts_in_list_order() {
+        let rules = vec![
+            count_rule("firefox", OutputSelector::External, 1, "1"),
+            count_rule("firefox", OutputSelector::Builtin, 0, "1"),
+        ];
+        let outputs = [out("DP-3", false), out("eDP-1", false)];
+        let wss = [ws_named("DP-3", "1", 0), ws_named("eDP-1", "1", 0)];
+        // Both windows ended up on the laptop, e.g. after an unplug.
+        let windows = [
+            nth_window("firefox", "first", 0),
+            nth_window("firefox", "second", 1),
+        ];
+        let moves = reshuffle_moves(&rules, &wss, &outputs, &windows);
+        assert_eq!(moves.len(), 1);
+        assert_eq!(moves[0].toplevel.title, "second");
+        assert_eq!(moves[0].output, Some("DP-3"));
     }
 }

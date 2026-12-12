@@ -414,6 +414,7 @@ impl AppModel {
             &self.outputs,
             &snap.app_id,
             &snap.title,
+            crate::decide::earlier_windows(&self.toplevels, &snap.identifier),
         )
     }
 
