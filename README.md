@@ -600,6 +600,23 @@ It lets you:
 
   `--debug` prints each connected output's make, model, orientation and
   whether it counts as built-in, so you can see what a rule will match.
+- **Only after N windows** — a rule can require that at least N other
+  windows it matches were opened before this one (the default, 0, means
+  always). Stack it above a plain rule to treat an app's later windows
+  differently from its first:
+
+  | Order | App ID | Only after | Workspace | Match monitor by |
+  |---|---|---|---|---|
+  | 1 | `google-chrome` | 1 window | 2 | Any external monitor |
+  | 2 | `google-chrome` | 0 | 1 | The built-in screen |
+
+  The first Chrome window goes to the laptop and later ones to the external
+  screen; with no external screen connected, rule 1 is skipped and every
+  window falls through to rule 2. Only windows the rule itself matches
+  count, so a title filter narrows the count and title-less popups never
+  count. For windows that are already open (*Apply all rules*, *try now*,
+  monitor changes), each window counts the matching windows opened before
+  it.
 - **Re-placed on monitor changes** — when a monitor is plugged in or
   removed, COSMIC moves workspaces between screens on its own. About 1.5 s
   after the last change, the applet re-runs the rules against every open
